@@ -31,6 +31,7 @@ const state = {
     tag: "",
     type: "",
     categoryL1: "",
+    accountId: "",
     start: "",
     end: "",
     minAmount: "",
@@ -636,6 +637,7 @@ const I18N = {
     txFilterTagPlaceholder: "Search transactions...",
     txFilterAllTypes: "All types",
     txFilterAllCategories: "All categories",
+    txFilterAllAccounts: "All accounts",
     txFilterStartDate: "Start date",
     txFilterEndDate: "End date",
     txFilterAmountMin: "Min amount",
@@ -1142,6 +1144,7 @@ const I18N = {
     txFilterTagPlaceholder: "搜索交易、备注、标签...",
     txFilterAllTypes: "全部类型",
     txFilterAllCategories: "全部分类",
+    txFilterAllAccounts: "全部钱包",
     txFilterStartDate: "开始日期",
     txFilterEndDate: "结束日期",
     txFilterAmountMin: "最小金额",
@@ -1493,6 +1496,12 @@ function bindUI() {
   $("#transactionEditForm [name=category_l1]").addEventListener("change", populateTransactionEditL2Select);
   $("#transactionEditForm [name=type]").addEventListener("change", handleTransactionEditTypeChange);
   $("#transactionEditForm [name=transfer_reason]").addEventListener("change", handleTransactionEditTypeChange);
+  $("#transactionEditForm [name=currency_original]").addEventListener("change", () => {
+    const fxInput = $("#transactionEditForm [name=fx_rate]");
+    if (fxInput instanceof HTMLInputElement) {
+      fxInput.value = "";
+    }
+  });
   $("#openQuickAddBtn").addEventListener("click", () => openSheet("quickEntrySheet"));
   $("#openSettingsBtn").addEventListener("click", () => openSheet("settingsSheet"));
   const settingsSheet = $("#settingsSheet");
@@ -1752,12 +1761,15 @@ function bindUI() {
   });
   $("#quickEntryForm [name=account_from_id]").addEventListener("change", () => {
     if (state.quickEntryType === "expense") {
-      syncQuickEntryCurrencyToLedgerBase();
+      syncQuickEntryCurrencyToLinkedAccount();
     }
     rememberQuickEntryPreferences();
     void updateQuickEntryFlow();
   });
   $("#quickEntryForm [name=account_to_id]").addEventListener("change", () => {
+    if (state.quickEntryType === "income") {
+      syncQuickEntryCurrencyToLinkedAccount();
+    }
     rememberQuickEntryPreferences();
     void updateQuickEntryFlow();
   });
@@ -4002,6 +4014,8 @@ async function loadAccounts() {
   renderAccounts();
   await loadAccountPeriodTxs();
   populateAccountSelects();
+  populateTransactionFilterAccountSelect();
+  applyTransactionFiltersToInputs();
   populateTransactionEditAccountSelects();
   populateQuickEntryAccounts();
   renderDashboardNotifications();
@@ -4242,8 +4256,6 @@ function renderQuickL2Grid() {
   const l1Prompt = t("promptL2Name", {
     l1: getL1DisplayName(l1, { bilingualDefault: false, localizeDefault: true }) || l1
   });
-  const remainder = rows.length % 4;
-  const addSlotCount = remainder === 0 ? 1 : 4 - remainder;
   grid.innerHTML = rows
     .map((row) => {
       const label = String(row.name || "");
@@ -4257,7 +4269,7 @@ function renderQuickL2Grid() {
         </button>
       `;
     })
-    .join("") + Array.from({ length: addSlotCount }, () => `
+    .join("") + `
         <button
           class="quick-icon-btn quick-add-icon-btn"
           type="button"
@@ -4268,7 +4280,7 @@ function renderQuickL2Grid() {
         >
           <span class="quick-add-icon" aria-hidden="true">+</span>
         </button>
-      `).join("");
+      `;
 }
 
 function renderQuickTransferReasonGrid() {
@@ -4517,10 +4529,11 @@ function applyQuickEntryPreferencesForType(type) {
   if (mode === "expense") {
     const from = $("#quickEntryForm [name=account_from_id]");
     if (from) setSelectValueIfExists(from, prefs.account_from_id || "");
-    syncQuickEntryCurrencyToLedgerBase();
+    syncQuickEntryCurrencyToLinkedAccount();
   } else if (mode === "income") {
     const to = $("#quickEntryForm [name=account_to_id]");
     if (to) setSelectValueIfExists(to, prefs.account_to_id || "");
+    syncQuickEntryCurrencyToLinkedAccount();
   } else {
     const from = $("#quickEntryForm [name=account_from_id]");
     const to = $("#quickEntryForm [name=account_to_id]");
@@ -4568,11 +4581,24 @@ function setSelectValueIfExists(selectEl, value) {
   if (hasOption) selectEl.value = text;
 }
 
-function syncQuickEntryCurrencyToLedgerBase() {
+function getAccountCurrencyById(accountId) {
+  const numericId = Number(accountId || 0);
+  if (!numericId) return "";
+  const account = (state.accounts || []).find((row) => Number(row.id) === numericId);
+  return ensureUICurrency(account?.currency || "");
+}
+
+function syncQuickEntryCurrencyToLinkedAccount() {
   const currencySelect = $("#quickEntryForm [name=currency_original]");
   if (!(currencySelect instanceof HTMLSelectElement)) return;
   const ledgerCurrency = ensureUICurrency(state.settings?.base_currency || "USD");
-  setSelectValueIfExists(currencySelect, ledgerCurrency);
+  let nextCurrency = ledgerCurrency;
+  if (state.quickEntryType === "expense") {
+    nextCurrency = getAccountCurrencyById($("#quickEntryForm [name=account_from_id]")?.value) || ledgerCurrency;
+  } else if (state.quickEntryType === "income") {
+    nextCurrency = getAccountCurrencyById($("#quickEntryForm [name=account_to_id]")?.value) || ledgerCurrency;
+  }
+  setSelectValueIfExists(currencySelect, nextCurrency);
 }
 
 function loadQuickEntryPreferences() {
@@ -4934,15 +4960,13 @@ async function submitTransactionForm(event) {
 
   try {
     await api("/api/v1/transactions", { method: "POST", body: JSON.stringify(payload) });
-    showToast(t("transactionCreated"));
-    try {
-      await refreshAfterLedgerChange();
-      $("#transactionForm [name=amount_original]").value = "";
-      $("#transactionForm [name=note]").value = "";
-      $("#transactionForm [name=tags]").value = "";
-    } catch (error) {
-      showRefreshFailureToast(error);
+    if (payload.type !== "expense") {
+      showToast(t("transactionCreated"));
     }
+    $("#transactionForm [name=amount_original]").value = "";
+    $("#transactionForm [name=note]").value = "";
+    $("#transactionForm [name=tags]").value = "";
+    void refreshAfterLedgerChangeDeferred();
   } catch (error) {
     showErrorToast(error);
   }
@@ -4987,25 +5011,21 @@ async function submitQuickEntryForm(event) {
   rememberQuickEntryPreferences();
   try {
     await api("/api/v1/transactions", { method: "POST", body: JSON.stringify(payload) });
-    showToast(
-      state.quickEntryType === "income"
-        ? t("saveIncome")
-        : state.quickEntryType === "transfer"
-          ? t("saveTransfer")
-          : t("expenseSaved")
-    );
-    try {
-      await refreshAfterLedgerChange();
-      closeSheet("quickEntrySheet");
-      const amountInput = $("#quickEntryForm [name=amount_original]");
-      if (amountInput) amountInput.value = "0";
-      const noteInput = $("#quickEntryForm [name=note]");
-      if (noteInput instanceof HTMLInputElement) noteInput.value = "";
-      syncQuickAmountDisplay(0);
-      validateQuickEntryAmount();
-    } catch (error) {
-      showRefreshFailureToast(error);
+    if (state.quickEntryType !== "expense") {
+      showToast(
+        state.quickEntryType === "income"
+          ? t("saveIncome")
+          : t("saveTransfer")
+      );
     }
+    closeSheet("quickEntrySheet");
+    const amountInput = $("#quickEntryForm [name=amount_original]");
+    if (amountInput) amountInput.value = "0";
+    const noteInput = $("#quickEntryForm [name=note]");
+    if (noteInput instanceof HTMLInputElement) noteInput.value = "";
+    syncQuickAmountDisplay(0);
+    validateQuickEntryAmount();
+    void refreshAfterLedgerChangeDeferred();
   } catch (error) {
     showErrorToast(error);
   }
@@ -6983,6 +7003,7 @@ function syncTransactionFiltersFromInputs() {
   const tagInput = $("#transactionTagFilter");
   const typeSelect = $("#transactionTypeFilter");
   const categorySelect = $("#transactionCategoryFilter");
+  const accountSelect = $("#transactionAccountFilter");
   const startInput = $("#transactionStartFilter");
   const endInput = $("#transactionEndFilter");
   const minAmountInput = $("#transactionAmountMinFilter");
@@ -6994,6 +7015,8 @@ function syncTransactionFiltersFromInputs() {
     typeSelect instanceof HTMLSelectElement ? String(typeSelect.value || "").trim().toLowerCase() : "";
   state.txFilters.categoryL1 =
     categorySelect instanceof HTMLSelectElement ? String(categorySelect.value || "").trim() : "";
+  state.txFilters.accountId =
+    accountSelect instanceof HTMLSelectElement ? String(accountSelect.value || "").trim() : "";
   state.txFilters.start = startInput instanceof HTMLInputElement ? normalizeTransactionFilterDate(startInput.value) : "";
   state.txFilters.end = endInput instanceof HTMLInputElement ? normalizeTransactionFilterDate(endInput.value) : "";
   state.txFilters.minAmount =
@@ -7017,6 +7040,12 @@ function applyTransactionFiltersToInputs() {
     const nextCategory = String(state.txFilters.categoryL1 || "");
     const hasOption = Array.from(categorySelect.options).some((option) => option.value === nextCategory);
     categorySelect.value = hasOption ? nextCategory : "";
+  }
+  const accountSelect = $("#transactionAccountFilter");
+  if (accountSelect instanceof HTMLSelectElement) {
+    const nextAccountId = String(state.txFilters.accountId || "");
+    const hasOption = Array.from(accountSelect.options).some((option) => option.value === nextAccountId);
+    accountSelect.value = hasOption ? nextAccountId : "";
   }
   const startInput = $("#transactionStartFilter");
   if (startInput instanceof HTMLInputElement) {
@@ -7042,6 +7071,7 @@ function resetTransactionFilters() {
     tag: "",
     type: "",
     categoryL1: "",
+    accountId: "",
     start: "",
     end: "",
     minAmount: "",
@@ -7055,6 +7085,7 @@ function hasAdvancedTransactionFilters() {
   return Boolean(
     String(filters.type || "").trim() ||
       String(filters.categoryL1 || "").trim() ||
+      String(filters.accountId || "").trim() ||
       String(filters.start || "").trim() ||
       String(filters.end || "").trim() ||
       String(filters.minAmount || "").trim() ||
@@ -7098,6 +7129,24 @@ function populateTransactionFilterCategorySelect() {
   select.value = nextValue;
 }
 
+function populateTransactionFilterAccountSelect() {
+  const select = $("#transactionAccountFilter");
+  if (!(select instanceof HTMLSelectElement)) return;
+  const currentValue = String(state.txFilters?.accountId || select.value || "").trim();
+  const accounts = Array.isArray(state.accounts) ? state.accounts : [];
+  select.innerHTML = "";
+  const allOption = new Option(t("txFilterAllAccounts"), "");
+  allOption.id = "transactionAccountFilterAllOption";
+  select.appendChild(allOption);
+  for (const account of accounts) {
+    const label = `${account.name} · ${formatCurrencyUnitWithMode(account.currency, "code")}`;
+    select.appendChild(new Option(label, String(account.id)));
+  }
+  const nextValue = accounts.some((account) => String(account.id) === currentValue) ? currentValue : "";
+  state.txFilters.accountId = nextValue;
+  select.value = nextValue;
+}
+
 function buildTransactionRequestParams(options = {}) {
   const params = new URLSearchParams();
   const start = normalizeTransactionFilterDate(state.txFilters?.start);
@@ -7115,6 +7164,8 @@ function buildTransactionRequestParams(options = {}) {
   if (["expense", "income", "transfer"].includes(type)) params.set("type", type);
   const categoryL1 = String(state.txFilters?.categoryL1 || "").trim();
   if (categoryL1) params.set("category_l1", categoryL1);
+  const accountId = String(state.txFilters?.accountId || "").trim();
+  if (accountId) params.set("account_id", accountId);
   if (options.includePagination) {
     params.set("limit", String(options.limit || TRANSACTION_RECORDS_PAGE_SIZE));
     params.set("offset", String(options.offset || 0));
@@ -8143,6 +8194,14 @@ async function refreshAfterLedgerChange() {
   ]);
 }
 
+async function refreshAfterLedgerChangeDeferred() {
+  try {
+    await refreshAfterLedgerChange();
+  } catch (error) {
+    showRefreshFailureToast(error);
+  }
+}
+
 function escapeHtml(input) {
   return String(input)
     .replaceAll("&", "&amp;")
@@ -8388,10 +8447,12 @@ function applyI18n() {
   setText("transactionTypeFilterIncomeOption", t("txTypeIncome"));
   setText("transactionTypeFilterTransferOption", t("txTypeTransfer"));
   setText("transactionCategoryFilterAllOption", t("txFilterAllCategories"));
+  setText("transactionAccountFilterAllOption", t("txFilterAllAccounts"));
   setText("applyTxFilterBtn", t("txFilterApply"));
   setText("resetTxFilterBtn", t("txFilterReset"));
   const transactionTagFilterInput = $("#transactionTagFilter");
   if (transactionTagFilterInput) transactionTagFilterInput.placeholder = t("txFilterTagPlaceholder");
+  setAttr("transactionAccountFilter", "aria-label", t("txFilterAllAccounts"));
   setAttr("transactionStartFilter", "aria-label", t("txFilterStartDate"));
   setAttr("transactionEndFilter", "aria-label", t("txFilterEndDate"));
   const transactionAmountMinFilter = $("#transactionAmountMinFilter");
